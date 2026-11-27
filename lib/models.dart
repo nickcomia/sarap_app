@@ -210,6 +210,20 @@ class UserProfile {
   }
 }
 
+/// Opening and closing time of one day, as 24-hour "HH:mm" text.
+class DayHours {
+  final String opens;
+  final String closes;
+  const DayHours(this.opens, this.closes);
+
+  @override
+  bool operator ==(Object other) =>
+      other is DayHours && other.opens == opens && other.closes == closes;
+
+  @override
+  int get hashCode => Object.hash(opens, closes);
+}
+
 class Restaurant {
   final String id;
   final String name;
@@ -253,6 +267,11 @@ class Restaurant {
   /// Days the restaurant is closed, as DateTime weekday numbers
   /// (1 = Monday ... 7 = Sunday).
   final List<int> closedDays;
+
+  /// Hours for each weekday (1 = Monday ... 7 = Sunday). A day that is not
+  /// in the map is closed. Null means the restaurant still uses the older
+  /// single [opensAt]/[closesAt]/[closedDays] hours.
+  final Map<int, DayHours>? dayHours;
   bool isSaved;
 
   Restaurant({
@@ -276,6 +295,7 @@ class Restaurant {
     this.opensAt,
     this.closesAt,
     this.closedDays = const [],
+    this.dayHours,
     this.isSaved = false,
   });
 
@@ -300,27 +320,53 @@ class Restaurant {
     return h * 60 + min;
   }
 
-  /// True when both an opening and a closing time are stored.
-  bool get hasHours => _minutesOf(opensAt) != null && _minutesOf(closesAt) != null;
+  /// The hours of every open weekday. Uses [dayHours] when present, otherwise
+  /// turns the older single hours into the same hours on every day that is
+  /// not closed. Empty means the hours are not known.
+  Map<int, DayHours> get weekSchedule {
+    final per = dayHours;
+    if (per != null && per.isNotEmpty) return per;
+    final o = opensAt;
+    final c = closesAt;
+    if (_minutesOf(o) == null || _minutesOf(c) == null) return const {};
+    return {
+      for (var d = 1; d <= 7; d++)
+        if (!closedDays.contains(d)) d: DayHours(o!, c!)
+    };
+  }
+
+  /// True when opening hours are stored.
+  bool get hasHours => weekSchedule.isNotEmpty;
 
   /// Whether the restaurant is open at [now]: true or false when the hours
-  /// are known, null when they are not.
+  /// are known, null when they are not. A closing time earlier than the
+  /// opening time means it closes after midnight, and that late part still
+  /// belongs to the day it opened on.
   bool? isOpenAt(DateTime now) {
-    final open = _minutesOf(opensAt);
-    final close = _minutesOf(closesAt);
-    if (open == null || close == null) return null;
+    final sched = weekSchedule;
+    if (sched.isEmpty) return null;
     final minute = now.hour * 60 + now.minute;
-    bool closedOn(int weekday) => closedDays.contains(weekday);
 
-    if (open == close) return !closedOn(now.weekday); // open all day
-    if (open < close) {
-      return !closedOn(now.weekday) && minute >= open && minute < close;
+    final today = sched[now.weekday];
+    if (today != null) {
+      final open = _minutesOf(today.opens) ?? 0;
+      final close = _minutesOf(today.closes) ?? 0;
+      if (open == close) return true; // open all day
+      if (open < close) {
+        if (minute >= open && minute < close) return true;
+      } else if (minute >= open) {
+        return true; // opened today, closes after midnight
+      }
     }
-    // Closes after midnight, for example 17:00 to 01:00.
-    if (minute >= open) return !closedOn(now.weekday);
-    if (minute < close) {
-      final yesterday = now.weekday == 1 ? 7 : now.weekday - 1;
-      return !closedOn(yesterday);
+
+    // Still open from yesterday's late hours (for example Fri 10:00 to 00:00
+    // is still open at 11:30 PM, and Fri 17:00 to 01:00 is open at 00:30 Sat).
+    final yesterday = now.weekday == 1 ? 7 : now.weekday - 1;
+    final y = sched[yesterday];
+    if (y != null) {
+      final open = _minutesOf(y.opens) ?? 0;
+      final close = _minutesOf(y.closes) ?? 0;
+      if (open > close && minute < close) return true;
     }
     return false;
   }
@@ -336,21 +382,47 @@ class Restaurant {
     return '$h12:${m.toString().padLeft(2, '0')} $suffix';
   }
 
-  /// "8:00 AM – 9:00 PM", with the closed days added when there are any.
-  String get hoursLabel {
-    final open = _minutesOf(opensAt);
-    final close = _minutesOf(closesAt);
-    if (open == null || close == null) return 'Hours not available';
-    final range = open == close
-        ? 'Open 24 hours'
-        : '${_clock(open)} – ${_clock(close)}';
+  /// Text for a week of hours. Same hours every open day:
+  /// "8:00 AM – 9:00 PM · Closed Sat". Different hours: one line per group
+  /// of days, for example "Mon–Thu: 10:00 AM – 8:00 PM".
+  static String scheduleLabel(Map<int, DayHours> sched) {
+    if (sched.isEmpty) return 'Hours not available';
     const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    final days = ([...closedDays]..sort())
-        .where((d) => d >= 1 && d <= 7)
-        .map((d) => names[d - 1])
-        .join(', ');
-    return days.isEmpty ? range : '$range · Closed $days';
+
+    String range(DayHours h) {
+      final o = _minutesOf(h.opens) ?? 0;
+      final c = _minutesOf(h.closes) ?? 0;
+      return o == c ? 'Open 24 hours' : '${_clock(o)} – ${_clock(c)}';
+    }
+
+    String span(int a, int b) =>
+        a == b ? names[a - 1] : '${names[a - 1]}–${names[b - 1]}';
+
+    final distinct = sched.values.toSet();
+    if (distinct.length == 1) {
+      final closed = [
+        for (var d = 1; d <= 7; d++)
+          if (!sched.containsKey(d)) names[d - 1]
+      ];
+      final r = range(distinct.first);
+      return closed.isEmpty ? r : '$r · Closed ${closed.join(', ')}';
+    }
+
+    final lines = <String>[];
+    var start = 1;
+    while (start <= 7) {
+      final h = sched[start];
+      var end = start;
+      while (end < 7 && sched[end + 1] == h) {
+        end++;
+      }
+      lines.add('${span(start, end)}: ${h == null ? 'Closed' : range(h)}');
+      start = end + 1;
+    }
+    return lines.join('\n');
   }
+
+  String get hoursLabel => scheduleLabel(weekSchedule);
 
   /// "₱200 – ₱1,240" when a range is known, otherwise the ₱ level.
   String get priceLabel {

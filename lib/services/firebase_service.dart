@@ -39,6 +39,9 @@ class ViolationOutcome {
 ///                                    strikes, bannedUntil, status, ... }
 ///   profiles/{uid}               -> onboarding + health profile fields
 ///   restaurants/{restaurantId}   -> sample Tanauan City restaurants
+///                                   (weekSchedule: { "1": {opens, closes}, ... }
+///                                   1 = Monday ... 7 = Sunday; a missing day
+///                                   is closed)
 ///   reviews/{uid_restaurantId}   -> user reviews (pending/approved/rejected)
 ///   moderationActions/{id}       -> audit trail of warnings, bans, disables
 ///   users/{uid}/saved/{restaurantId}     -> bookmark marker docs
@@ -416,9 +419,7 @@ class FirebaseService {
       latitude: (r['latitude'] as num?)?.toDouble() ?? 14.0863,
       longitude: (r['longitude'] as num?)?.toDouble() ?? 121.1497,
       imageUrl: r['imageUrl'],
-      opensAt: _cleanTime(r['opensAt']),
-      closesAt: _cleanTime(r['closesAt']),
-      closedDays: _asDayList(r['closedDays']),
+      dayHours: _weekScheduleFromData(r),
     );
   }
 
@@ -486,9 +487,10 @@ class FirebaseService {
     required double latitude,
     required double longitude,
     String? imageUrl,
-    String? opensAt, // "HH:mm", for example "08:00"
-    String? closesAt,
-    List<int>? closedDays, // 1 = Monday ... 7 = Sunday
+    // One entry for each OPEN day: 1 = Monday ... 7 = Sunday, value is
+    // {'opens': 'HH:mm', 'closes': 'HH:mm'}. A day that is not in the map
+    // is closed. Opens == closes (00:00 / 00:00) means open 24 hours.
+    Map<int, Map<String, String>>? dayHours,
   }) async {
     final doc = _db.collection('restaurants').doc();
     await doc.set({
@@ -506,7 +508,7 @@ class FirebaseService {
       'latitude': latitude,
       'longitude': longitude,
       'imageUrl': imageUrl,
-      ..._hoursFields(opensAt, closesAt, closedDays, creating: true),
+      ..._hoursFields(dayHours, creating: true),
     });
     return doc.id;
   }
@@ -525,6 +527,7 @@ class FirebaseService {
   }
 
   /// Closed days stored as weekday numbers 1..7. Anything else is ignored.
+  /// Only used to read restaurants saved before per-day hours existed.
   static List<int> _asDayList(dynamic value) {
     if (value is! List) return [];
     return [
@@ -533,31 +536,66 @@ class FirebaseService {
     ];
   }
 
-  /// The hours fields to store. A value that is not passed (null) is left
-  /// out, so an older form that does not know about hours never wipes them.
-  /// An empty text clears the stored time (when updating).
-  static Map<String, dynamic> _hoursFields(
-      String? opensAt, String? closesAt, List<int>? closedDays,
-      {bool creating = false}) {
-    final out = <String, dynamic>{};
-    void time(String key, String? v) {
-      if (v == null) return;
-      if (v.trim().isEmpty) {
-        if (!creating) out[key] = FieldValue.delete();
-        return;
-      }
-      final t = _cleanTime(v);
-      if (t == null) throw ApiException('Enter the time like 08:00');
-      out[key] = t;
+  /// Reads a restaurant's week schedule (weekday 1..7 -> hours).
+  ///
+  /// New data has a 'weekSchedule' map. Older restaurants only have
+  /// 'opensAt', 'closesAt' and 'closedDays'; those are turned into the same
+  /// hours for every day that is not closed, so nothing is lost before the
+  /// administrator edits them. A day that is missing from the result is
+  /// closed; an empty result means "no hours set".
+  static Map<int, DayHours> _weekScheduleFromData(Map<String, dynamic> r) {
+    final out = <int, DayHours>{};
+    final raw = r['weekSchedule'];
+
+    if (raw is Map) {
+      raw.forEach((k, v) {
+        final day = int.tryParse(k.toString());
+        if (day == null || day < 1 || day > 7 || v is! Map) return;
+        final o = _cleanTime(v['opens']);
+        final c = _cleanTime(v['closes']);
+        if (o != null && c != null) out[day] = DayHours(o, c);
+      });
+      return out;
     }
 
-    time('opensAt', opensAt);
-    time('closesAt', closesAt);
-    if (closedDays != null) {
-      out['closedDays'] = [
-        for (final d in closedDays)
-          if (d >= 1 && d <= 7) d
-      ];
+    // Older documents.
+    final o = _cleanTime(r['opensAt']);
+    final c = _cleanTime(r['closesAt']);
+    if (o == null || c == null) return out;
+    final closed = _asDayList(r['closedDays']).toSet();
+    for (var d = 1; d <= 7; d++) {
+      if (!closed.contains(d)) out[d] = DayHours(o, c);
+    }
+    return out;
+  }
+
+  /// The hours fields to store. A null [dayHours] leaves the stored hours
+  /// alone, so an older form that does not know about hours never wipes
+  /// them. An empty map means "no hours set" (every day cleared).
+  ///
+  /// When updating, the old single-schedule fields are removed so the two
+  /// formats can never disagree.
+  static Map<String, dynamic> _hoursFields(
+      Map<int, Map<String, String>>? dayHours,
+      {bool creating = false}) {
+    if (dayHours == null) return {};
+
+    final week = <String, Map<String, String>>{};
+    final days = dayHours.keys.toList()..sort();
+    for (final d in days) {
+      if (d < 1 || d > 7) continue;
+      final h = dayHours[d]!;
+      final o = _cleanTime(h['opens']);
+      final c = _cleanTime(h['closes']);
+      if (o == null || c == null) throw ApiException('Enter the time like 08:00');
+      week['$d'] = {'opens': o, 'closes': c};
+    }
+
+    final out = <String, dynamic>{'weekSchedule': week};
+    if (!creating) {
+      out['opensAt'] = FieldValue.delete();
+      out['closesAt'] = FieldValue.delete();
+      out['closedDays'] = FieldValue.delete();
     }
     return out;
   }
@@ -577,7 +615,8 @@ class FirebaseService {
   }
 
   /// Gives every restaurant that has no opening hours typical hours for its
-  /// type. Restaurants that already have hours are not touched. Returns how
+  /// type, the same for all seven days. Restaurants that already have hours
+  /// (in either the new or the older format) are not touched. Returns how
   /// many restaurants were updated.
   static Future<int> fillMissingHours() async {
     final snap = await _db.collection('restaurants').get();
@@ -585,14 +624,16 @@ class FirebaseService {
     var n = 0;
     for (final d in snap.docs) {
       final m = d.data();
-      if (_cleanTime(m['opensAt']) != null && _cleanTime(m['closesAt']) != null) {
-        continue;
-      }
+      if (_weekScheduleFromData(m).isNotEmpty) continue;
       final h = _defaultHoursFor((m['type'] ?? '').toString());
       batch.update(d.reference, {
-        'opensAt': h.$1,
-        'closesAt': h.$2,
-        'closedDays': <int>[],
+        'weekSchedule': {
+          for (var day = 1; day <= 7; day++)
+            '$day': {'opens': h.$1, 'closes': h.$2},
+        },
+        'opensAt': FieldValue.delete(),
+        'closesAt': FieldValue.delete(),
+        'closedDays': FieldValue.delete(),
       });
       n++;
     }
@@ -770,9 +811,9 @@ class FirebaseService {
     required double latitude,
     required double longitude,
     String? imageUrl,
-    String? opensAt, // null = leave the stored hours unchanged
-    String? closesAt,
-    List<int>? closedDays,
+    // null = leave the stored hours unchanged. An empty map = no hours set.
+    // See addRestaurant for the shape.
+    Map<int, Map<String, String>>? dayHours,
   }) async {
     await _db.collection('restaurants').doc(id).update({
       'name': name,
@@ -786,7 +827,7 @@ class FirebaseService {
       'latitude': latitude,
       'longitude': longitude,
       'imageUrl': imageUrl,
-      ..._hoursFields(opensAt, closesAt, closedDays),
+      ..._hoursFields(dayHours),
     });
   }
 
