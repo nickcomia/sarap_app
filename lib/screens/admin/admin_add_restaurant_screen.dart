@@ -44,7 +44,12 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
   // DateTime.weekday: 1 = Mon ... 7 = Sun.
   static const _dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   final Map<int, _DayState> _days = {for (var d = 1; d <= 7; d++) d: _DayState()};
-  String? _hoursError;
+
+  /// Hours problems by weekday. Overlaps, duplicates and equal times show
+  /// as soon as they happen; missing times show once the admin has tried to
+  /// save. Kept up to date while they fix them.
+  Map<int, String> _errors = {};
+  bool _hoursChecked = false;
 
   /// Establishment types used by the app. Keep these identical to the chips
   /// in the onboarding screen, because matching compares the exact text.
@@ -165,19 +170,18 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
         _oldPriceText = r.priceRange;
       }
 
-      // Saved operating hours, one entry for each open day. Older restaurants
-      // with a single set of hours show the same hours on every open day.
-      // The same opening and closing time means the place is open all day.
+      // Saved operating hours. weekSchedule already turns older single-hours
+      // records into the same hours on every open day. A day that is not in
+      // it is closed.
       for (final e in r.weekSchedule.entries) {
-        final o = _parseTime(e.value.opens);
-        final c = _parseTime(e.value.closes);
-        final s = _days[e.key]!;
-        s.open = true;
-        if (o != null && c != null && o == c) {
-          s.h24 = true;
-        } else {
-          s.opens = o;
-          s.closes = c;
+        final s = _days[e.key];
+        if (s == null) continue;
+        s.status = e.value.status;
+        if (e.value.status == DayStatus.open) {
+          s.periods = [
+            for (final p in e.value.periods)
+              _PeriodState(_parseTime(p.opens), _parseTime(p.closes))
+          ];
         }
       }
     } else {
@@ -231,9 +235,100 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
     super.dispose();
   }
 
-  Future<void> _pickTime({required int day, required bool opening}) async {
-    final s = _days[day]!;
-    final initial = (opening ? s.opens : s.closes) ??
+  // --- Operating hours logic ------------------------------------------------
+
+  /// Builds the week from the form and finds every problem with it.
+  /// `week` holds the days that are usable; `errors` the days that are not
+  /// valid (with a message each).
+  ///
+  /// With [strict] true (when saving) a day that is Open but has no period,
+  /// or a period with a missing time, is an error. With [strict] false (live
+  /// checking while editing) those unfinished rows are simply left out, so
+  /// the admin is not told off for a row they have not filled in yet, but
+  /// overlaps, duplicates and equal times are still reported at once.
+  ({Map<int, DayHours> week, Map<int, String> errors}) _analyze({bool strict = true}) {
+    final week = <int, DayHours>{};
+    final errors = <int, String>{};
+    for (var d = 1; d <= 7; d++) {
+      final s = _days[d]!;
+      if (s.status == DayStatus.closed) {
+        week[d] = const DayHours.closed();
+      } else if (s.status == DayStatus.open24) {
+        week[d] = const DayHours.open24();
+      } else {
+        if (s.periods.isEmpty) {
+          if (strict) {
+            errors[d] = 'Add at least one opening period, or set the day to Closed.';
+          }
+          continue;
+        }
+        final incomplete = <int>[
+          for (var i = 0; i < s.periods.length; i++)
+            if (s.periods[i].opens == null || s.periods[i].closes == null) i + 1
+        ];
+        if (strict && incomplete.isNotEmpty) {
+          errors[d] = incomplete.length == 1
+              ? 'Period ${incomplete.first}: set both times, or remove it.'
+              : 'Periods ${incomplete.join(', ')}: set both times, or remove them.';
+          continue;
+        }
+        final complete = [
+          for (final p in s.periods)
+            if (p.opens != null && p.closes != null)
+              TimeRange(_fmt24(p.opens!), _fmt24(p.closes!))
+        ];
+        if (complete.isEmpty) continue;
+        week[d] = DayHours.open(complete);
+      }
+    }
+    Restaurant.validateWeek(week).forEach((d, msg) => errors.putIfAbsent(d, () => msg));
+    return (week: week, errors: errors);
+  }
+
+  /// Changes the hours form, and refreshes the messages straight away.
+  void _edit(VoidCallback change) {
+    setState(() {
+      change();
+      _errors = _analyze(strict: _hoursChecked).errors;
+    });
+  }
+
+  /// Open, Closed and Open 24 Hours exclude each other: a day has exactly one
+  /// status. The periods are kept while the day is Closed or Open 24 Hours,
+  /// so switching back to Open brings them back.
+  void _setStatus(int day, DayStatus status) {
+    _edit(() {
+      final s = _days[day]!;
+      s.status = status;
+      // Switching to Open with nothing to restore starts with one empty row.
+      if (status == DayStatus.open && s.periods.isEmpty) {
+        s.periods.add(_PeriodState());
+      }
+    });
+  }
+
+  /// Each day has its own list of periods, so adding or removing one never
+  /// touches another day.
+  void _addPeriod(int day) => _edit(() => _days[day]!.periods.add(_PeriodState()));
+
+  /// Removes one period. Period numbers are worked out from the position in
+  /// the list, so they renumber by themselves. Removing the last period
+  /// leaves the day with no hours, so the day becomes Closed.
+  void _removePeriod(int day, int index) {
+    _edit(() {
+      final s = _days[day]!;
+      s.periods.removeAt(index);
+      if (s.periods.isEmpty) s.status = DayStatus.closed;
+    });
+  }
+
+  Future<void> _pickTime({
+    required int day,
+    required int index,
+    required bool opening,
+  }) async {
+    final p = _days[day]!.periods[index];
+    final initial = (opening ? p.opens : p.closes) ??
         (opening
             ? const TimeOfDay(hour: 8, minute: 0)
             : const TimeOfDay(hour: 20, minute: 0));
@@ -243,63 +338,157 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
       helpText: '${_dayNames[day - 1]} ${opening ? 'opening' : 'closing'} time',
     );
     if (picked == null || !mounted) return;
-    setState(() {
+    _edit(() {
       if (opening) {
-        s.opens = picked;
+        p.opens = picked;
       } else {
-        s.closes = picked;
+        p.closes = picked;
       }
-      _hoursError = null;
     });
   }
 
-  void _copyToAll(int from) {
+  static bool _sameSet(Set<int> a, Set<int> b) =>
+      a.length == b.length && a.containsAll(b);
+
+  /// Copies one day's status and every one of its periods to the days the
+  /// admin picks: all other days, weekdays, weekends, or single days. The
+  /// source day is never changed (every period is copied, not shared), and
+  /// the snackbar offers Undo.
+  Future<void> _copyHours(int from) async {
+    final others = [
+      for (var d = 1; d <= 7; d++)
+        if (d != from) d
+    ];
+    final presets = <String, Set<int>>{
+      'All other days': others.toSet(),
+      'Weekdays': {1, 2, 3, 4, 5}..remove(from),
+      'Weekends': {6, 7}..remove(from),
+    };
+    final selected = <int>{};
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text('Copy ${_dayNames[from - 1]} hours to…'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Copies the status and all periods (${_daySummary(_days[from]!).toLowerCase()}).',
+                    style: const TextStyle(fontSize: 12, color: AppColors.muted),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 0,
+                    children: [
+                      for (final e in presets.entries)
+                        if (e.value.isNotEmpty)
+                          ChoiceChip(
+                            label: Text(e.key),
+                            visualDensity: VisualDensity.compact,
+                            selected: _sameSet(selected, e.value),
+                            onSelected: (_) => setLocal(() {
+                              final already = _sameSet(selected, e.value);
+                              selected.clear();
+                              if (!already) selected.addAll(e.value);
+                            }),
+                          ),
+                    ],
+                  ),
+                  const Divider(height: 16),
+                  for (final d in others)
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(_dayNames[d - 1]),
+                      value: selected.contains(d),
+                      onChanged: (v) => setLocal(() {
+                        if (v == true) {
+                          selected.add(d);
+                        } else {
+                          selected.remove(d);
+                        }
+                      }),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel')),
+            ElevatedButton(
+                onPressed: selected.isEmpty ? null : () => Navigator.of(ctx).pop(true),
+                child: const Text('Copy')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+
     final src = _days[from]!;
-    setState(() {
-      for (var d = 1; d <= 7; d++) {
-        if (d == from) continue;
-        final s = _days[d]!;
-        s.open = src.open;
-        s.h24 = src.h24;
-        s.opens = src.opens;
-        s.closes = src.closes;
+    // What the target days looked like, so Undo can put it back.
+    final before = {for (final d in selected) d: _days[d]!.copy()};
+
+    _edit(() {
+      for (final d in selected) {
+        final t = _days[d]!;
+        t.status = src.status;
+        t.periods = [for (final p in src.periods) p.copy()];
       }
-      _hoursError = null;
     });
+
+    final ordered = selected.toList()..sort();
+    final label = selected.length == others.length
+        ? 'all other days'
+        : ordered.map((d) => _dayNames[d - 1]).join(', ');
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Copied ${_dayNames[from - 1]} hours to $label'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () {
+            if (!mounted) return;
+            _edit(() {
+              before.forEach((d, state) => _days[d] = state);
+            });
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _save() async {
-    if (!_formKey.currentState!.validate()) return;
+    final formOk = _formKey.currentState!.validate();
+
+    // Check the hours too (strictly, now that the admin is saving), so every
+    // problem shows at once.
+    _hoursChecked = true;
+    final result = _analyze(strict: true);
+    setState(() => _errors = result.errors);
+    if (!formOk) return;
+
+    if (result.errors.isNotEmpty) {
+      final first = result.errors.keys.reduce((a, b) => a < b ? a : b);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+              'Fix the operating hours. ${_dayNames[first - 1]}: ${result.errors[first]}')));
+      return;
+    }
+
     final loc = parseLatLng(_locationCtrl.text);
     if (loc == null) return;
 
-    // Operating hours, one entry for each open day. A day that is switched
-    // off is closed. No open day at all means "no hours set".
-    final dayHours = <int, Map<String, String>>{};
-    String? hoursProblem;
-    for (var d = 1; d <= 7; d++) {
-      final s = _days[d]!;
-      if (!s.open) continue;
-      final name = _dayNames[d - 1];
-      if (s.h24) {
-        dayHours[d] = {'opens': '00:00', 'closes': '00:00'};
-      } else if (s.opens == null || s.closes == null) {
-        hoursProblem = '$name: set both the opening and the closing time, or switch the day off.';
-        break;
-      } else if (s.opens == s.closes) {
-        hoursProblem = '$name: opening and closing time are the same. '
-            'Use "24 hours" if the place never closes.';
-        break;
-      } else {
-        dayHours[d] = {'opens': _fmt24(s.opens!), 'closes': _fmt24(s.closes!)};
-      }
-    }
-    if (hoursProblem != null) {
-      setState(() => _hoursError = hoursProblem);
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(hoursProblem)));
-      return;
-    }
+    final dayHours = result.week; // all 7 days, closed days included
 
     final minPrice = int.parse(_minPriceCtrl.text.trim());
     final maxPrice = int.parse(_maxPriceCtrl.text.trim());
@@ -411,58 +600,130 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
   Widget _timeField({
     required String label,
     required TimeOfDay? value,
-    required bool enabled,
     required VoidCallback onTap,
-    required VoidCallback onClear,
   }) {
     return InkWell(
-      onTap: enabled ? onTap : null,
+      onTap: onTap,
       borderRadius: BorderRadius.circular(12),
       child: InputDecorator(
         isEmpty: false,
         decoration: InputDecoration(
           labelText: label,
-          enabled: enabled,
-          suffixIcon: (value != null && enabled)
-              ? IconButton(
-                  tooltip: 'Clear',
-                  icon: const Icon(Icons.close, size: 18),
-                  onPressed: onClear,
-                )
-              : const Icon(Icons.access_time, size: 20),
+          isDense: true,
+          suffixIcon: const Icon(Icons.access_time, size: 18),
         ),
         child: Text(
           value == null ? 'Not set' : _fmt12(value),
-          style: TextStyle(color: value == null || !enabled ? AppColors.muted : null),
+          style: TextStyle(color: value == null ? AppColors.muted : null),
         ),
       ),
     );
   }
 
-  String _hoursPreview() {
-    final sched = <int, DayHours>{};
-    for (var d = 1; d <= 7; d++) {
-      final s = _days[d]!;
-      if (!s.open) continue;
-      if (s.h24) {
-        sched[d] = const DayHours('00:00', '00:00');
-      } else if (s.opens != null && s.closes != null) {
-        sched[d] = DayHours(_fmt24(s.opens!), _fmt24(s.closes!));
-      }
+  /// Small note under a period when it ends at midnight or after it.
+  String? _periodHint(_PeriodState p) {
+    final o = p.opens;
+    final c = p.closes;
+    if (o == null || c == null) return null;
+    final om = o.hour * 60 + o.minute;
+    final cm = c.hour * 60 + c.minute;
+    if (om == cm) return null;
+    if (cm == 0) return 'Closes at midnight';
+    if (cm < om) return 'Overnight: closes at ${_fmt12(c)} the next day';
+    return null;
+  }
+
+  Widget _periodRow(int d, int i) {
+    final s = _days[d]!;
+    final p = s.periods[i];
+    final hint = _periodHint(p);
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.fromLTRB(10, 8, 2, 8),
+      decoration: BoxDecoration(
+        color: AppColors.border.withValues(alpha: 0.25),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (s.periods.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('Period ${i + 1}',
+                  style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.muted)),
+            ),
+          Row(
+            children: [
+              Expanded(
+                child: _timeField(
+                  label: 'Opens',
+                  value: p.opens,
+                  onTap: () => _pickTime(day: d, index: i, opening: true),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _timeField(
+                  label: 'Closes',
+                  value: p.closes,
+                  onTap: () => _pickTime(day: d, index: i, opening: false),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Remove these hours',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.remove_circle_outline,
+                    size: 22, color: Colors.red.shade400),
+                onPressed: () => _removePeriod(d, i),
+              ),
+            ],
+          ),
+          if (hint != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(hint,
+                  style: const TextStyle(fontSize: 11.5, color: AppColors.muted)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _daySummary(_DayState s) {
+    switch (s.status) {
+      case DayStatus.closed:
+        return 'Closed';
+      case DayStatus.open24:
+        return 'Open all day';
+      case DayStatus.open:
+        final n = s.periods.length;
+        if (n == 0) return 'No hours yet';
+        return n == 1 ? '1 period' : '$n periods';
     }
-    if (sched.isEmpty) {
-      return 'No hours set. Diners will see "Hours not available" for this place.';
-    }
-    return 'Shown in the app as:\n${Restaurant.scheduleLabel(sched)}';
+  }
+
+  Widget _statusChip(int d, DayStatus status, String label) {
+    final s = _days[d]!;
+    return ChoiceChip(
+      label: Text(label),
+      selected: s.status == status,
+      visualDensity: VisualDensity.compact,
+      onSelected: (_) => _setStatus(d, status),
+    );
   }
 
   Widget _dayCard(int d) {
     final s = _days[d]!;
+    final error = _errors[d];
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.fromLTRB(14, 6, 8, 12),
+      padding: const EdgeInsets.fromLTRB(14, 6, 6, 12),
       decoration: BoxDecoration(
-        border: Border.all(color: AppColors.border),
+        border: Border.all(color: error != null ? Colors.red.shade400 : AppColors.border),
         borderRadius: BorderRadius.circular(14),
       ),
       child: Column(
@@ -473,70 +734,68 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
               Text(_dayNames[d - 1],
                   style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               const SizedBox(width: 10),
-              if (!s.open)
-                const Text('Closed',
-                    style: TextStyle(fontSize: 12.5, color: AppColors.muted)),
-              const Spacer(),
-              if (s.open) ...[
-                FilterChip(
-                  label: const Text('24 hours'),
-                  selected: s.h24,
-                  onSelected: (v) => setState(() {
-                    s.h24 = v;
-                    _hoursError = null;
-                  }),
-                ),
-                IconButton(
-                  tooltip: 'Copy these hours to all days',
-                  icon: const Icon(Icons.copy_all, size: 20),
-                  onPressed: () => _copyToAll(d),
-                ),
-              ],
-              Switch(
-                value: s.open,
-                onChanged: (v) => setState(() {
-                  s.open = v;
-                  _hoursError = null;
-                }),
+              Expanded(
+                child: Text(_daySummary(s),
+                    style: const TextStyle(fontSize: 12.5, color: AppColors.muted)),
+              ),
+              IconButton(
+                tooltip: 'Copy these hours to other days',
+                icon: const Icon(Icons.copy_all, size: 20),
+                onPressed: () => _copyHours(d),
               ),
             ],
           ),
-          if (s.open && !s.h24)
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 0,
+              children: [
+                _statusChip(d, DayStatus.open, 'Open'),
+                _statusChip(d, DayStatus.closed, 'Closed'),
+                _statusChip(d, DayStatus.open24, 'Open 24 Hours'),
+              ],
+            ),
+          ),
+          if (s.status == DayStatus.open)
             Padding(
-              padding: const EdgeInsets.only(top: 6, right: 6),
-              child: Row(
+              padding: const EdgeInsets.only(right: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: _timeField(
-                      label: 'Opens',
-                      value: s.opens,
-                      enabled: true,
-                      onTap: () => _pickTime(day: d, opening: true),
-                      onClear: () => setState(() {
-                        s.opens = null;
-                        _hoursError = null;
-                      }),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _timeField(
-                      label: 'Closes',
-                      value: s.closes,
-                      enabled: true,
-                      onTap: () => _pickTime(day: d, opening: false),
-                      onClear: () => setState(() {
-                        s.closes = null;
-                        _hoursError = null;
-                      }),
+                  for (var i = 0; i < s.periods.length; i++) _periodRow(d, i),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () => _addPeriod(d),
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('Add Hours'),
                     ),
                   ),
                 ],
               ),
             ),
+          if (error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4, right: 8),
+              child: Text(error,
+                  style: TextStyle(color: Colors.red.shade700, fontSize: 12.5)),
+            ),
         ],
       ),
     );
+  }
+
+  String _hoursPreview() {
+    final week = _analyze(strict: false).week;
+    final shown = {
+      for (final e in week.entries)
+        if (e.value.status != DayStatus.closed) e.key: e.value
+    };
+    if (shown.isEmpty) {
+      return 'No hours set. Diners will see "Hours not available" for this place.';
+    }
+    return 'Shown in the app as:\n${Restaurant.scheduleLabel(week)}';
   }
 
   Widget _hoursSection() {
@@ -547,17 +806,11 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
         const SizedBox(height: 4),
         const Text(
-            'Switch on the days it is open and set the times for each day. '
-            'Use the copy button to give every day the same hours.',
+            'Choose Open, Closed or Open 24 Hours for each day. A day can have '
+            'several opening periods. Use the copy button to reuse a day\'s hours.',
             style: TextStyle(fontSize: 12, color: AppColors.muted)),
         const SizedBox(height: 10),
         for (var d = 1; d <= 7; d++) _dayCard(d),
-        if (_hoursError != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(_hoursError!,
-                style: TextStyle(color: Colors.red.shade700, fontSize: 12.5)),
-          ),
         const SizedBox(height: 6),
         Text(_hoursPreview(),
             style: const TextStyle(fontSize: 12, color: AppColors.muted)),
@@ -720,10 +973,22 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
   }
 }
 
-/// The editable hours of one weekday in the form.
-class _DayState {
-  bool open = false;
-  bool h24 = false;
+/// One opening period in the form. Either time can still be empty.
+class _PeriodState {
   TimeOfDay? opens;
   TimeOfDay? closes;
+  _PeriodState([this.opens, this.closes]);
+  _PeriodState copy() => _PeriodState(opens, closes);
+}
+
+/// The editable hours of one weekday in the form.
+class _DayState {
+  DayStatus status = DayStatus.closed;
+  List<_PeriodState> periods = [];
+
+  /// An independent copy (used by Copy and Undo, so two days never share a
+  /// period object).
+  _DayState copy() => _DayState()
+    ..status = status
+    ..periods = [for (final p in periods) p.copy()];
 }

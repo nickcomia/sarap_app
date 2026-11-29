@@ -210,18 +210,71 @@ class UserProfile {
   }
 }
 
-/// Opening and closing time of one day, as 24-hour "HH:mm" text.
-class DayHours {
+/// One opening period of a day, as 24-hour "HH:mm" text.
+/// A closing time earlier than the opening time means it closes after
+/// midnight. A closing time of "00:00" means the end of the day.
+class TimeRange {
   final String opens;
   final String closes;
-  const DayHours(this.opens, this.closes);
+  const TimeRange(this.opens, this.closes);
 
   @override
   bool operator ==(Object other) =>
-      other is DayHours && other.opens == opens && other.closes == closes;
+      other is TimeRange && other.opens == opens && other.closes == closes;
 
   @override
   int get hashCode => Object.hash(opens, closes);
+}
+
+enum DayStatus { open, closed, open24 }
+
+/// The hours of one weekday: closed, open 24 hours, or one or more periods.
+class DayHours {
+  final DayStatus status;
+
+  /// Only used when [status] is [DayStatus.open]. Sorted by opening time.
+  final List<TimeRange> periods;
+
+  const DayHours._(this.status, this.periods);
+  const DayHours.closed()
+      : status = DayStatus.closed,
+        periods = const [];
+  const DayHours.open24()
+      : status = DayStatus.open24,
+        periods = const [];
+
+  factory DayHours.open(List<TimeRange> periods) {
+    final sorted = [...periods]..sort((a, b) =>
+        (Restaurant._minutesOf(a.opens) ?? 0)
+            .compareTo(Restaurant._minutesOf(b.opens) ?? 0));
+    return DayHours._(DayStatus.open, List.unmodifiable(sorted));
+  }
+
+  /// Older single-period form. The same opening and closing time meant
+  /// "open all day".
+  factory DayHours(String opens, String closes) => opens == closes
+      ? const DayHours.open24()
+      : DayHours.open([TimeRange(opens, closes)]);
+
+  /// First period (kept so older code that read one opens/closes still works).
+  String get opens => periods.isEmpty ? '00:00' : periods.first.opens;
+  String get closes => periods.isEmpty ? '00:00' : periods.first.closes;
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! DayHours ||
+        other.status != status ||
+        other.periods.length != periods.length) {
+      return false;
+    }
+    for (var i = 0; i < periods.length; i++) {
+      if (periods[i] != other.periods[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(status, Object.hashAll(periods));
 }
 
 class Restaurant {
@@ -268,9 +321,10 @@ class Restaurant {
   /// (1 = Monday ... 7 = Sunday).
   final List<int> closedDays;
 
-  /// Hours for each weekday (1 = Monday ... 7 = Sunday). A day that is not
-  /// in the map is closed. Null means the restaurant still uses the older
-  /// single [opensAt]/[closesAt]/[closedDays] hours.
+  /// Hours for each weekday (1 = Monday ... 7 = Sunday). A day may be closed,
+  /// open 24 hours, or have several opening periods (see [DayHours]). A day
+  /// that is not in the map is closed. Null means the restaurant still uses
+  /// the older single [opensAt]/[closesAt]/[closedDays] hours.
   final Map<int, DayHours>? dayHours;
   bool isSaved;
 
@@ -336,43 +390,187 @@ class Restaurant {
   }
 
   /// True when opening hours are stored.
-  bool get hasHours => weekSchedule.isNotEmpty;
+  bool get hasHours => _hasOpenDay;
 
   /// Whether the restaurant is open at [now]: true or false when the hours
   /// are known, null when they are not. A closing time earlier than the
   /// opening time means it closes after midnight, and that late part still
   /// belongs to the day it opened on.
   bool? isOpenAt(DateTime now) {
-    final sched = weekSchedule;
-    if (sched.isEmpty) return null;
-    final minute = now.hour * 60 + now.minute;
-
-    final today = sched[now.weekday];
-    if (today != null) {
-      final open = _minutesOf(today.opens) ?? 0;
-      final close = _minutesOf(today.closes) ?? 0;
-      if (open == close) return true; // open all day
-      if (open < close) {
-        if (minute >= open && minute < close) return true;
-      } else if (minute >= open) {
-        return true; // opened today, closes after midnight
-      }
-    }
-
-    // Still open from yesterday's late hours (for example Fri 10:00 to 00:00
-    // is still open at 11:30 PM, and Fri 17:00 to 01:00 is open at 00:30 Sat).
-    final yesterday = now.weekday == 1 ? 7 : now.weekday - 1;
-    final y = sched[yesterday];
-    if (y != null) {
-      final open = _minutesOf(y.opens) ?? 0;
-      final close = _minutesOf(y.closes) ?? 0;
-      if (open > close && minute < close) return true;
+    if (!_hasOpenDay) return null;
+    final t = (now.weekday - 1) * 1440 + now.hour * 60 + now.minute;
+    for (final s in _openStretches()) {
+      if (t >= s[0] && t < s[1]) return true;
     }
     return false;
   }
 
-  /// Open right now? Null when the hours are not known.
-  bool? get isOpenNow => isOpenAt(DateTime.now());
+  /// The current time in the Philippines (UTC+8), as a DateTime whose
+  /// weekday, hour and minute are Philippine local time. Restaurant hours
+  /// are Philippine hours, so a diner with a different device time zone
+  /// still gets the right answer.
+  static DateTime philippineNow() =>
+      DateTime.now().toUtc().add(const Duration(hours: 8));
+
+  /// Open right now (Philippine time)? Null when the hours are not known.
+  bool? get isOpenNow => isOpenAt(philippineNow());
+
+  /// "Closes at 5:00 PM", "Reopens at 1:00 PM" or "Opens tomorrow at
+  /// 8:00 AM" for the current moment. Null when unknown or always open.
+  String? get statusDetailNow => statusDetail(philippineNow());
+
+  /// Gaps between today's opening periods (Philippine time).
+  List<String> get breaksToday => breaksOn(philippineNow().weekday);
+
+  /// Every opening period of today (Philippine time), one text per period,
+  /// for example ["8:00 AM – 12:00 PM", "1:00 PM – 8:00 PM"]. See [periodsOn].
+  List<String> get periodsToday => periodsOn(philippineNow().weekday);
+
+  /// The opening periods of [weekday] (1 = Monday ... 7 = Sunday), one text
+  /// per period. Returns ["Open 24 hours"] for an all-day place,
+  /// ["Closed"] for a closed day and ["Hours not available"] when the
+  /// restaurant has no hours at all.
+  List<String> periodsOn(int weekday) {
+    if (!_hasOpenDay) return const ['Hours not available'];
+    final h = weekSchedule[weekday];
+    if (h == null || h.status == DayStatus.closed) return const ['Closed'];
+    if (h.status == DayStatus.open24) return const ['Open 24 hours'];
+    return [
+      for (final p in h.periods)
+        '${_clock(_minutesOf(p.opens) ?? 0)} – ${_clock(_minutesOf(p.closes) ?? 0)}'
+    ];
+  }
+
+  static const int _weekMinutes = 7 * 1440;
+
+  bool get _hasOpenDay =>
+      weekSchedule.values.any((h) => h.status != DayStatus.closed);
+
+  /// Every open stretch of the week as [start, end) minutes counted from
+  /// Monday 00:00, with touching or overlapping stretches merged. Overnight
+  /// periods run into the next day, and Sunday night runs into Monday (the
+  /// week repeats, so copies a week before and after are included).
+  List<List<int>> _openStretches() {
+    final raw = <List<int>>[];
+    weekSchedule.forEach((day, h) {
+      final base = (day - 1) * 1440;
+      if (h.status == DayStatus.open24) {
+        raw.add([base, base + 1440]);
+      } else if (h.status == DayStatus.open) {
+        for (final p in h.periods) {
+          final o = _minutesOf(p.opens) ?? 0;
+          final c = _minutesOf(p.closes) ?? 0;
+          if (o == c) {
+            raw.add([base, base + 1440]); // older "open all day"
+          } else {
+            raw.add([base + o, base + (c > o ? c : c + 1440)]);
+          }
+        }
+      }
+    });
+    if (raw.isEmpty) return const [];
+
+    final all = <List<int>>[
+      for (final s in raw)
+        for (final k in const [-1, 0, 1])
+          [s[0] + k * _weekMinutes, s[1] + k * _weekMinutes]
+    ]..sort((a, b) => a[0].compareTo(b[0]));
+
+    final merged = <List<int>>[all.first];
+    for (final s in all.skip(1)) {
+      if (s[0] <= merged.last[1]) {
+        if (s[1] > merged.last[1]) merged.last[1] = s[1];
+      } else {
+        merged.add([s[0], s[1]]);
+      }
+    }
+    return merged;
+  }
+
+  /// A short note about what happens next, for the moment [now]:
+  /// "Closes at 5:00 PM", "Reopens at 1:00 PM" (a break between periods),
+  /// "Opens at 8:00 AM", "Opens tomorrow at 8:00 AM" or "Opens Tue 8:00 AM".
+  /// Null when the hours are unknown or the place never closes.
+  String? statusDetail(DateTime now) {
+    if (!_hasOpenDay) return null;
+    const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    final t = (now.weekday - 1) * 1440 + now.hour * 60 + now.minute;
+    final dayStart = t - (t % 1440);
+    final stretches = _openStretches();
+
+    String clockOf(int abs) => _clock(((abs % _weekMinutes) + _weekMinutes) % 1440);
+    String nameOf(int abs) =>
+        names[(((abs % _weekMinutes) + _weekMinutes) % _weekMinutes) ~/ 1440];
+
+    for (final s in stretches) {
+      if (t >= s[0] && t < s[1]) {
+        if (s[1] - s[0] >= _weekMinutes) return null; // open all the time
+        final end = s[1];
+        final soon = end <= dayStart + 1440 ||
+            (end <= dayStart + 2880 && end - t <= 720);
+        return soon
+            ? 'Closes at ${clockOf(end)}'
+            : 'Closes ${nameOf(end)} ${clockOf(end)}';
+      }
+    }
+
+    // Closed now. It is a "break" only when one of TODAY's own opening
+    // periods has already started: hours that merely ran past midnight from
+    // yesterday do not count, so a bar that closed at 1:00 AM says
+    // "Opens at 5:00 PM" at 3:00 AM, not "Reopens".
+    final todays = weekSchedule[t ~/ 1440 + 1];
+    final minuteOfDay = t % 1440;
+    var openedToday = false;
+    if (todays != null) {
+      if (todays.status == DayStatus.open24) {
+        openedToday = true;
+      } else if (todays.status == DayStatus.open) {
+        openedToday = todays.periods
+            .any((p) => (_minutesOf(p.opens) ?? 0) <= minuteOfDay);
+      }
+    }
+
+    for (final s in stretches) {
+      if (s[0] > t) {
+        final start = s[0];
+        if (start < dayStart + 1440) {
+          return openedToday
+              ? 'Reopens at ${clockOf(start)}'
+              : 'Opens at ${clockOf(start)}';
+        }
+        if (start < dayStart + 2880) return 'Opens tomorrow at ${clockOf(start)}';
+        return 'Opens ${nameOf(start)} ${clockOf(start)}';
+      }
+    }
+    return null;
+  }
+
+  /// Temporary closures between the opening periods of [weekday], for
+  /// example ["12:00 PM – 1:00 PM"]. Empty when there are none.
+  List<String> breaksOn(int weekday) {
+    final h = weekSchedule[weekday];
+    if (h == null || h.status != DayStatus.open) return const [];
+    final spans = <List<int>>[];
+    for (final p in h.periods) {
+      final o = _minutesOf(p.opens);
+      final c = _minutesOf(p.closes);
+      if (o == null || c == null || o == c) return const [];
+      spans.add([o, c > o ? c : c + 1440]);
+    }
+    if (spans.length < 2) return const [];
+    spans.sort((a, b) => a[0].compareTo(b[0]));
+    final out = <String>[];
+    // Track the latest end so a long period that contains a shorter one
+    // never produces a false gap.
+    var latestEnd = spans.first[1];
+    for (var i = 1; i < spans.length; i++) {
+      if (spans[i][0] > latestEnd) {
+        out.add('${_clock(latestEnd)} – ${_clock(spans[i][0])}');
+      }
+      if (spans[i][1] > latestEnd) latestEnd = spans[i][1];
+    }
+    return out;
+  }
 
   static String _clock(int minutes) {
     final h24 = (minutes ~/ 60) % 24;
@@ -384,15 +582,22 @@ class Restaurant {
 
   /// Text for a week of hours. Same hours every open day:
   /// "8:00 AM – 9:00 PM · Closed Sat". Different hours: one line per group
-  /// of days, for example "Mon–Thu: 10:00 AM – 8:00 PM".
-  static String scheduleLabel(Map<int, DayHours> sched) {
+  /// of days, for example "Mon–Thu: 10:00 AM – 8:00 PM". A day with several
+  /// periods lists them separated by commas.
+  static String scheduleLabel(Map<int, DayHours> all) {
+    final sched = {
+      for (final e in all.entries)
+        if (e.value.status != DayStatus.closed) e.key: e.value
+    };
     if (sched.isEmpty) return 'Hours not available';
     const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
     String range(DayHours h) {
-      final o = _minutesOf(h.opens) ?? 0;
-      final c = _minutesOf(h.closes) ?? 0;
-      return o == c ? 'Open 24 hours' : '${_clock(o)} – ${_clock(c)}';
+      if (h.status == DayStatus.open24) return 'Open 24 hours';
+      return h.periods
+          .map((p) =>
+              '${_clock(_minutesOf(p.opens) ?? 0)} – ${_clock(_minutesOf(p.closes) ?? 0)}')
+          .join(', ');
     }
 
     String span(int a, int b) =>
@@ -420,6 +625,92 @@ class Restaurant {
       start = end + 1;
     }
     return lines.join('\n');
+  }
+
+  /// Checks a week of hours. Returns weekday (1..7) -> message for every
+  /// day with a problem; an empty map means the week is valid.
+  /// Checks: missing or equal times, duplicate periods, overlapping periods
+  /// (overnight periods included), and overnight hours that run into the
+  /// next day's own periods. Messages name the times involved, because the
+  /// periods of a day are sorted by opening time when they are stored.
+  static Map<int, String> validateWeek(Map<int, DayHours> week) {
+    const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    final errors = <int, String>{};
+    final spill = <int, int>{}; // weekday -> minutes it runs into the next day
+
+    for (final e in week.entries) {
+      final d = e.key;
+      final h = e.value;
+      if (h.status != DayStatus.open) continue;
+      if (h.periods.isEmpty) {
+        errors[d] = 'Add at least one opening period, or set the day to Closed.';
+        continue;
+      }
+
+      // Each span: [start, end, originalOpen, originalClose] where end may
+      // be past 1440 for an overnight period.
+      final spans = <List<int>>[];
+      final seen = <TimeRange>{};
+      String? err;
+      for (final p in h.periods) {
+        final o = _minutesOf(p.opens);
+        final c = _minutesOf(p.closes);
+        if (o == null || c == null) {
+          err = 'Enter every time like 08:00.';
+          break;
+        }
+        if (o == c) {
+          err = 'Opening and closing time are both ${_clock(o)}. '
+              'Use Open 24 Hours if the place never closes.';
+          break;
+        }
+        if (!seen.add(p)) {
+          err = 'Duplicate period ${_clock(o)} – ${_clock(c)}. Remove one of them.';
+          break;
+        }
+        spans.add([o, c > o ? c : c + 1440, o, c]);
+      }
+
+      if (err == null) {
+        spans.sort((a, b) => a[0].compareTo(b[0]));
+        for (var i = 1; i < spans.length; i++) {
+          if (spans[i][0] < spans[i - 1][1]) {
+            err = 'Overlap: ${_clock(spans[i - 1][2])} – ${_clock(spans[i - 1][3])} '
+                'and ${_clock(spans[i][2])} – ${_clock(spans[i][3])}. '
+                'Change or remove one of them.';
+            break;
+          }
+        }
+      }
+
+      if (err != null) {
+        errors[d] = err;
+      } else {
+        final over = spans.map((s) => s[1] - 1440).fold<int>(0, (a, b) => a > b ? a : b);
+        if (over > 0) spill[d] = over;
+      }
+    }
+
+    // Overnight hours must not run into the next day's own hours.
+    spill.forEach((d, minutes) {
+      final next = d == 7 ? 1 : d + 1;
+      final nh = week[next];
+      if (nh == null || nh.status == DayStatus.closed) return;
+      var clash = nh.status == DayStatus.open24;
+      if (nh.status == DayStatus.open) {
+        for (final p in nh.periods) {
+          final o = _minutesOf(p.opens);
+          if (o != null && o < minutes) clash = true;
+        }
+      }
+      if (clash) {
+        errors.putIfAbsent(
+            next,
+            () => 'Overlaps with ${names[d - 1]} hours that run past midnight '
+                'until ${_clock(minutes)}.');
+      }
+    });
+    return errors;
   }
 
   String get hoursLabel => scheduleLabel(weekSchedule);

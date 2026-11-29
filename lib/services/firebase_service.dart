@@ -39,9 +39,11 @@ class ViolationOutcome {
 ///                                    strikes, bannedUntil, status, ... }
 ///   profiles/{uid}               -> onboarding + health profile fields
 ///   restaurants/{restaurantId}   -> sample Tanauan City restaurants
-///                                   (weekSchedule: { "1": {opens, closes}, ... }
-///                                   1 = Monday ... 7 = Sunday; a missing day
-///                                   is closed)
+///                                   (weekSchedule: { "1": {status,
+///                                   periods:[{opens, closes}], opens, closes}, ... }
+///                                   1 = Monday ... 7 = Sunday; status is
+///                                   "open", "closed" or "open24"; a missing
+///                                   day is closed)
 ///   reviews/{uid_restaurantId}   -> user reviews (pending/approved/rejected)
 ///   moderationActions/{id}       -> audit trail of warnings, bans, disables
 ///   users/{uid}/saved/{restaurantId}     -> bookmark marker docs
@@ -487,10 +489,9 @@ class FirebaseService {
     required double latitude,
     required double longitude,
     String? imageUrl,
-    // One entry for each OPEN day: 1 = Monday ... 7 = Sunday, value is
-    // {'opens': 'HH:mm', 'closes': 'HH:mm'}. A day that is not in the map
-    // is closed. Opens == closes (00:00 / 00:00) means open 24 hours.
-    Map<int, Map<String, String>>? dayHours,
+    // One entry per weekday (1 = Monday ... 7 = Sunday). A day may be closed,
+    // open 24 hours, or have several periods. See DayHours in models.dart.
+    Map<int, DayHours>? dayHours,
   }) async {
     final doc = _db.collection('restaurants').doc();
     await doc.set({
@@ -536,13 +537,13 @@ class FirebaseService {
     ];
   }
 
-  /// Reads a restaurant's week schedule (weekday 1..7 -> hours).
+  /// Reads a restaurant's week schedule (weekday 1..7 -> hours). A day that
+  /// is missing from the result is closed; an empty result means "no hours".
   ///
-  /// New data has a 'weekSchedule' map. Older restaurants only have
-  /// 'opensAt', 'closesAt' and 'closedDays'; those are turned into the same
-  /// hours for every day that is not closed, so nothing is lost before the
-  /// administrator edits them. A day that is missing from the result is
-  /// closed; an empty result means "no hours set".
+  /// Understands three shapes, so no migration is needed:
+  ///  1. newest:  weekSchedule.N = { status, periods: [{opens, closes}, ...] }
+  ///  2. previous: weekSchedule.N = { opens, closes }  (same times = 24 hours)
+  ///  3. oldest:  opensAt / closesAt / closedDays on the restaurant document
   static Map<int, DayHours> _weekScheduleFromData(Map<String, dynamic> r) {
     final out = <int, DayHours>{};
     final raw = r['weekSchedule'];
@@ -551,6 +552,30 @@ class FirebaseService {
       raw.forEach((k, v) {
         final day = int.tryParse(k.toString());
         if (day == null || day < 1 || day > 7 || v is! Map) return;
+
+        final status = v['status'];
+        if (status == 'closed') return;
+        if (status == 'open24') {
+          out[day] = const DayHours.open24();
+          return;
+        }
+
+        final periods = <TimeRange>[];
+        final list = v['periods'];
+        if (list is List) {
+          for (final p in list) {
+            if (p is! Map) continue;
+            final o = _cleanTime(p['opens']);
+            final c = _cleanTime(p['closes']);
+            if (o != null && c != null && o != c) periods.add(TimeRange(o, c));
+          }
+        }
+        if (periods.isNotEmpty) {
+          out[day] = DayHours.open(periods);
+          return;
+        }
+
+        // Shape 2: a single opens/closes pair.
         final o = _cleanTime(v['opens']);
         final c = _cleanTime(v['closes']);
         if (o != null && c != null) out[day] = DayHours(o, c);
@@ -558,7 +583,7 @@ class FirebaseService {
       return out;
     }
 
-    // Older documents.
+    // Shape 3.
     final o = _cleanTime(r['opensAt']);
     final c = _cleanTime(r['closesAt']);
     if (o == null || c == null) return out;
@@ -569,26 +594,77 @@ class FirebaseService {
     return out;
   }
 
+  /// True when the restaurant document carries opening hours in ANY stored
+  /// format, including a week the administrator deliberately set to closed
+  /// on every day (which reads back as an empty schedule, because closed
+  /// days are left out of [_weekScheduleFromData]).
+  static bool _hasStoredHours(Map<String, dynamic> r) {
+    if (_weekScheduleFromData(r).isNotEmpty) return true;
+    final raw = r['weekSchedule'];
+    if (raw is Map) {
+      for (final v in raw.values) {
+        if (v is Map && v['status'] == 'closed') return true;
+      }
+    }
+    return false;
+  }
+
+  /// One day as stored in Firestore. 'opens'/'closes' repeat the first
+  /// period so app versions that only know one period per day still show
+  /// sensible hours.
+  static Map<String, dynamic> _dayToMap(DayHours h) {
+    if (h.status == DayStatus.closed) {
+      return {'status': 'closed', 'periods': <Map<String, String>>[]};
+    }
+    if (h.status == DayStatus.open24) {
+      return {
+        'status': 'open24',
+        'periods': <Map<String, String>>[],
+        'opens': '00:00',
+        'closes': '00:00',
+      };
+    }
+    final periods = <Map<String, String>>[];
+    for (final p in h.periods) {
+      final o = _cleanTime(p.opens);
+      final c = _cleanTime(p.closes);
+      if (o == null || c == null) throw ApiException('Enter the time like 08:00');
+      periods.add({'opens': o, 'closes': c});
+    }
+    // An "open" day with no periods has no hours: store it as closed rather
+    // than failing on periods.first.
+    if (periods.isEmpty) {
+      return {'status': 'closed', 'periods': <Map<String, String>>[]};
+    }
+    return {
+      'status': 'open',
+      'periods': periods,
+      'opens': periods.first['opens'],
+      'closes': periods.first['closes'],
+    };
+  }
+
   /// The hours fields to store. A null [dayHours] leaves the stored hours
-  /// alone, so an older form that does not know about hours never wipes
-  /// them. An empty map means "no hours set" (every day cleared).
-  ///
-  /// When updating, the old single-schedule fields are removed so the two
-  /// formats can never disagree.
-  static Map<String, dynamic> _hoursFields(
-      Map<int, Map<String, String>>? dayHours,
+  /// alone, so a caller that does not know about hours never wipes them.
+  /// Only weekSchedule (and the removal of the three older fields) is
+  /// touched; nothing else on the restaurant is overwritten.
+  static Map<String, dynamic> _hoursFields(Map<int, DayHours>? dayHours,
       {bool creating = false}) {
     if (dayHours == null) return {};
 
-    final week = <String, Map<String, String>>{};
+    // Last line of defence: the admin form already checks this.
+    const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    final problems = Restaurant.validateWeek(dayHours);
+    if (problems.isNotEmpty) {
+      final d = problems.keys.reduce((a, b) => a < b ? a : b);
+      throw ApiException('${names[d - 1]}: ${problems[d]}');
+    }
+
+    final week = <String, Map<String, dynamic>>{};
     final days = dayHours.keys.toList()..sort();
     for (final d in days) {
       if (d < 1 || d > 7) continue;
-      final h = dayHours[d]!;
-      final o = _cleanTime(h['opens']);
-      final c = _cleanTime(h['closes']);
-      if (o == null || c == null) throw ApiException('Enter the time like 08:00');
-      week['$d'] = {'opens': o, 'closes': c};
+      week['$d'] = _dayToMap(dayHours[d]!);
     }
 
     final out = <String, dynamic>{'weekSchedule': week};
@@ -616,20 +692,20 @@ class FirebaseService {
 
   /// Gives every restaurant that has no opening hours typical hours for its
   /// type, the same for all seven days. Restaurants that already have hours
-  /// (in either the new or the older format) are not touched. Returns how
-  /// many restaurants were updated.
+  /// (in any of the stored formats, including a week set to closed on every
+  /// day) are not touched. Returns how many restaurants were updated.
   static Future<int> fillMissingHours() async {
     final snap = await _db.collection('restaurants').get();
     final batch = _db.batch();
     var n = 0;
     for (final d in snap.docs) {
       final m = d.data();
-      if (_weekScheduleFromData(m).isNotEmpty) continue;
+      if (_hasStoredHours(m)) continue;
       final h = _defaultHoursFor((m['type'] ?? '').toString());
+      final day = DayHours.open([TimeRange(h.$1, h.$2)]);
       batch.update(d.reference, {
         'weekSchedule': {
-          for (var day = 1; day <= 7; day++)
-            '$day': {'opens': h.$1, 'closes': h.$2},
+          for (var dayNo = 1; dayNo <= 7; dayNo++) '$dayNo': _dayToMap(day),
         },
         'opensAt': FieldValue.delete(),
         'closesAt': FieldValue.delete(),
@@ -811,9 +887,10 @@ class FirebaseService {
     required double latitude,
     required double longitude,
     String? imageUrl,
-    // null = leave the stored hours unchanged. An empty map = no hours set.
-    // See addRestaurant for the shape.
-    Map<int, Map<String, String>>? dayHours,
+    // One entry per weekday (1 = Monday ... 7 = Sunday). A day may be closed,
+    // open 24 hours, or have several periods. See DayHours in models.dart.
+    // null = leave the stored hours unchanged.
+    Map<int, DayHours>? dayHours,
   }) async {
     await _db.collection('restaurants').doc(id).update({
       'name': name,
@@ -931,8 +1008,33 @@ class FirebaseService {
   static Future<Map<String, dynamic>> _loadDashboardStats() async {
     final now = DateTime.now();
 
+    // Best-effort reads never throw: a blocked one comes back as null.
+    Future<QuerySnapshot<Map<String, dynamic>>?> soft(
+        Future<QuerySnapshot<Map<String, dynamic>>> f) async {
+      try {
+        return await f;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // Start every read at once instead of one after another.
+    final usersF = _db.collection('users').get();
+    final restF = _db.collection('restaurants').get();
+    final itemsF = _db.collectionGroup('menuItems').get();
+    final savedF = soft(_db.collectionGroup('saved').get());
+    final profilesF = soft(_db.collection('profiles').get());
+    final plansF = soft(_db.collectionGroup('mealPlan').get());
+    final reviewsF = soft(_db.collection('reviews').get());
+    final mealLogF = soft(_db.collectionGroup('mealLog').get());
+    final appealsF = soft(_db.collection('appeals').get());
+    final actionsF = soft(_db.collection('moderationActions').get());
+
+    // Users, restaurants and menu items are required for the dashboard.
+    await Future.wait([usersF, restF, itemsF]);
+    final usersSnap = await usersF;
+
     // ---- Users: growth and moderation state ----
-    final usersSnap = await _db.collection('users').get();
     var newUsers = 0;
     final weekCounts = List<int>.filled(8, 0);
     var withStrikes = 0, bannedNow = 0, disabledUsers = 0, totalStrikes = 0;
@@ -963,8 +1065,8 @@ class FirebaseService {
     ];
 
     // ---- Restaurants and menus ----
-    final restSnap = await _db.collection('restaurants').get();
-    final itemsSnap = await _db.collectionGroup('menuItems').get();
+    final restSnap = await restF;
+    final itemsSnap = await itemsF;
     final itemsPer = <String, int>{};
     for (final d in itemsSnap.docs) {
       final rid = d.reference.parent.parent!.id;
@@ -1027,7 +1129,8 @@ class FirebaseService {
     final saved = <String, int>{};
     var savedOk = true;
     try {
-      final s = await _db.collectionGroup('saved').get();
+      final s = await savedF;
+      if (s == null) throw StateError('saved blocked');
       for (final d in s.docs) {
         saved[d.id] = (saved[d.id] ?? 0) + 1;
       }
@@ -1056,7 +1159,8 @@ class FirebaseService {
     final demandCuisines = <String, int>{};
     final demandDiets = <String, int>{};
     try {
-      final ps = await _db.collection('profiles').get();
+      final ps = await profilesF;
+      if (ps == null) throw StateError('profiles blocked');
       profileCount = ps.docs.length;
       const goalLabels = {
         'lose': 'Lose weight',
@@ -1089,7 +1193,8 @@ class FirebaseService {
     var plansOk = true;
     final planUsers = <String>{};
     try {
-      final mp = await _db.collectionGroup('mealPlan').get();
+      final mp = await plansF;
+      if (mp == null) throw StateError('plans blocked');
       for (final d in mp.docs) {
         if (d.data()['dishName'] != null) {
           planUsers.add(d.reference.parent.parent!.id);
@@ -1106,7 +1211,8 @@ class FirebaseService {
     final reviewers = <String>{};
     final reviewedCounts = <String, int>{};
     try {
-      final rs = await _db.collection('reviews').get();
+      final rs = await reviewsF;
+      if (rs == null) throw StateError('reviews blocked');
       for (final d in rs.docs) {
         final m = d.data();
         reviewers.add((m['userId'] ?? '').toString());
@@ -1138,7 +1244,8 @@ class FirebaseService {
     final slotCounts = <String, int>{};
     final slotKcal = <String, int>{};
     try {
-      final ml = await _db.collectionGroup('mealLog').get();
+      final ml = await mealLogF;
+      if (ml == null) throw StateError('mealLog blocked');
       for (final d in ml.docs) {
         final m = d.data();
         if (m['source'] == 'eaten') {
@@ -1187,7 +1294,8 @@ class FirebaseService {
     var appealsOk = true;
     var aPending = 0, aApproved = 0, aRejected = 0;
     try {
-      final as = await _db.collection('appeals').get();
+      final as = await appealsF;
+      if (as == null) throw StateError('appeals blocked');
       for (final d in as.docs) {
         final st = d.data()['status'];
         if (st == 'approved') {
@@ -1204,7 +1312,8 @@ class FirebaseService {
     var actionsOk = true;
     final actionCounts = <String, int>{};
     try {
-      final ms = await _db.collection('moderationActions').get();
+      final ms = await actionsF;
+      if (ms == null) throw StateError('actions blocked');
       const actionLabels = {
         'warning': 'Warnings',
         'temporary_ban': 'Temporary bans',
