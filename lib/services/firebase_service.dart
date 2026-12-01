@@ -44,7 +44,7 @@ class ViolationOutcome {
 ///                                   1 = Monday ... 7 = Sunday; status is
 ///                                   "open", "closed" or "open24"; a missing
 ///                                   day is closed)
-///   reviews/{uid_restaurantId}   -> user reviews (pending/approved/rejected)
+///   reviews/{autoId}             -> user reviews (pending/approved/rejected)
 ///   moderationActions/{id}       -> audit trail of warnings, bans, disables
 ///   users/{uid}/saved/{restaurantId}     -> bookmark marker docs
 ///   users/{uid}/mealPlan/{day_slot}      -> one doc per meal slot
@@ -1874,9 +1874,7 @@ class FirebaseService {
     return list;
   }
 
-  /// The signed-in user's own review(s) of one restaurant (any status).
-  /// Normally at most one; older data saved before the one-review rule can
-  /// have more.
+  /// The signed-in user's own reviews of one restaurant (any status).
   static Future<List<Review>> fetchMyReviews(String restaurantId) async {
     final uid = currentUid;
     if (uid == null) return [];
@@ -1888,12 +1886,10 @@ class FirebaseService {
     return snap.docs.map(_reviewFromDoc).toList();
   }
 
-  /// Saves a review. Each user may write ONE review per restaurant: a new
-  /// review is stored under the id '<uid>_<restaurantId>', so a second one
-  /// for the same place cannot exist (the database rules enforce this too).
-  /// If the user already has a review of this place, it is edited instead:
-  /// it goes back to 'pending' so the admin checks the new text, and its
-  /// createdAt is kept. [reviewId] is the review being edited, if known.
+  /// Saves a review. A user may write several reviews of the same
+  /// restaurant. A new review gets an auto-generated id; pass [reviewId]
+  /// to edit an existing one. An edited review goes back to 'pending' so
+  /// the admin checks the new text, and its createdAt is kept.
   static Future<void> submitReview({
     required Restaurant restaurant,
     required String userName,
@@ -1912,17 +1908,9 @@ class FirebaseService {
         (dish == null || dish.trim().isEmpty) ? null : dish.trim();
 
     try {
-      // A review saved before the one-review rule has a random id. Edit it
-      // instead of creating a second review of the same place.
-      var editId = reviewId;
-      if (editId == null) {
-        final mine = await fetchMyReviews(restaurant.id);
-        if (mine.isNotEmpty) editId = mine.first.id;
-      }
-
-      if (editId != null) {
+      if (reviewId != null) {
         // Edit: same record, back to pending. createdAt is kept.
-        await _db.collection('reviews').doc(editId).update({
+        await _db.collection('reviews').doc(reviewId).update({
           'restaurantName': restaurant.name,
           'userName': userName,
           'rating': rating,
@@ -1933,7 +1921,7 @@ class FirebaseService {
           'updatedAt': FieldValue.serverTimestamp(),
         });
       } else {
-        await _db.collection('reviews').doc('${uid}_${restaurant.id}').set({
+        await _db.collection('reviews').add({
           'restaurantId': restaurant.id,
           'restaurantName': restaurant.name,
           'userId': uid,

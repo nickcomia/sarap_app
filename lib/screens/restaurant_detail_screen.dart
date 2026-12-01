@@ -681,10 +681,11 @@ class _RestaurantDetailScreenState extends State<RestaurantDetailScreen> {
         ? null
         : reviews.fold<int>(0, (s, r) => s + r.rating) / reviews.length;
 
-    // One review per restaurant, editable. An edit goes back to "waiting for
-    // approval" so the admin checks it. Approved reviews show in the list
-    // below (with an Edit button on your own); waiting and rejected ones are
-    // shown here, only to you.
+    // A user can write more than one review of a place, and each of their own
+    // reviews can be edited. An edit goes back to "waiting for approval" so
+    // the admin checks it. Approved reviews show in the list below (with an
+    // Edit button on your own); waiting and rejected ones are shown here,
+    // only to you.
     final myUid = FirebaseService.currentUid;
     final unapproved =
         _myReviews.where((x) => x.status != ReviewStatus.approved).toList();
@@ -697,14 +698,12 @@ class _RestaurantDetailScreenState extends State<RestaurantDetailScreen> {
       children: [
         if (app.isBanned)
           note('You can post reviews again on ${_date(app.bannedUntil!)}.')
-        else if (_myReviews.isEmpty)
+        else
           OutlinedButton.icon(
             onPressed: () => _writeReview(),
             icon: const Icon(Icons.rate_review_outlined),
             label: const Text('Write a review'),
-          )
-        else
-          note('You already reviewed this place. Use Edit on your review to change it.'),
+          ),
         for (final m in unapproved)
           Container(
             width: double.infinity,
