@@ -32,6 +32,15 @@ class _AdminReviewsScreenState extends State<AdminReviewsScreen> {
     });
     try {
       final list = await AdminService.fetchPendingReviews();
+      // Newest review first. Reviews with no date go to the bottom.
+      list.sort((a, b) {
+        final x = a['createdAt'];
+        final y = b['createdAt'];
+        if (x is DateTime && y is DateTime) return y.compareTo(x);
+        if (x is DateTime) return -1;
+        if (y is DateTime) return 1;
+        return 0;
+      });
       if (mounted) setState(() => _reviews = list);
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
