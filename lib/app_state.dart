@@ -131,6 +131,11 @@ class AppState extends ChangeNotifier {
   List<AiPick> aiPicks = [];
   bool loadingAiPicks = false;
 
+  /// True while [aiPicks] are the built-in top matches (shown instantly, and
+  /// kept when the AI service is down). Real AI picks replace them as soon
+  /// as they arrive, so the screen can label them differently.
+  bool aiPicksAreFallback = false;
+
   // True while a request is running, so duplicate calls are ignored.
   bool _aiRequestRunning = false;
 
@@ -139,9 +144,21 @@ class AppState extends ChangeNotifier {
   // after sign-out).
   int _aiRequestId = 0;
 
+  // After a failed AI request the app tries again a few times by itself.
+  Timer? _aiRetryTimer;
+  int _aiRetryCount = 0;
+  static const _aiRetryDelays = [
+    Duration(seconds: 20),
+    Duration(seconds: 60),
+    Duration(minutes: 3),
+  ];
+
   // v2: the cache now remembers which shortlist the picks were built from.
   static const _aiCacheKey = 'ai_picks_cache_v2';
   static const _aiCacheMaxAge = Duration(hours: 2);
+
+  /// Saved picks older than this are not shown, even as a backup.
+  static const _aiStaleMaxAge = Duration(days: 7);
 
   /// Identifies the shortlist the AI sees. If the ranking has not changed,
   /// the cached picks are still valid and no new Gemini request is needed.
@@ -153,15 +170,21 @@ class AppState extends ChangeNotifier {
   /// shortlist is unchanged. Pass forceRefresh: true after preferences
   /// change, since a stale cache would show outdated reasoning.
   ///
-  /// Picks that are already on screen are never removed: the spinner only
-  /// shows when there is nothing to display yet, and a slow, failed or
-  /// empty answer keeps the existing picks.
-  Future<void> loadAiRecommendations({bool forceRefresh = false}) async {
+  /// The picks section is never left empty: while the AI answers (or if it
+  /// fails) the app shows the last saved picks, or the built-in top matches.
+  /// Picks that are already on screen are never removed by a failed request,
+  /// and a failed request is retried a few times automatically.
+  Future<void> loadAiRecommendations({
+    bool forceRefresh = false,
+    bool isRetry = false,
+  }) async {
     // Ignore duplicate calls while one is already running.
     if (_aiRequestRunning && !forceRefresh) return;
+    if (!isRetry) _aiRetryCount = 0;
 
     final myId = ++_aiRequestId;
     _aiRequestRunning = true;
+    _aiRetryTimer?.cancel();
 
     try {
       if (!forceRefresh) {
@@ -169,24 +192,43 @@ class AppState extends ChangeNotifier {
         if (myId != _aiRequestId) return; // a newer request took over
         if (cached != null) {
           aiPicks = cached;
+          aiPicksAreFallback = false;
           return; // finally block notifies listeners
         }
       }
 
       final key = _shortlistKey();
+      final shortlist = sortedByMatch.take(8).toList();
+
+      // Nothing on screen yet: show the best thing available right away
+      // (last saved picks, else the built-in top matches) while the AI works.
+      if (aiPicks.isEmpty) {
+        await _showBestAvailablePicks(myId, shortlist);
+        if (myId != _aiRequestId) return;
+      }
       loadingAiPicks = aiPicks.isEmpty;
       notifyListeners();
 
       final fresh = await AiRecommendationService.getRecommendations(
         profile: profile,
-        shortlist: sortedByMatch.take(8).toList(),
+        shortlist: shortlist,
       );
       if (myId != _aiRequestId) return; // signed out or replaced meanwhile
 
-      // A failed or empty answer must never wipe picks already on screen.
       if (fresh.isNotEmpty) {
         aiPicks = fresh;
+        aiPicksAreFallback = false;
+        _aiRetryCount = 0;
         await _saveAiPicksToCache(fresh, key);
+      } else {
+        // The AI gave nothing. Whatever is on screen stays. If it is the
+        // built-in list, rebuild it in case the profile just changed.
+        if (aiPicksAreFallback) {
+          aiPicks = AiRecommendationService.fallbackPicks(
+              profile: profile, shortlist: shortlist);
+          aiPicksAreFallback = aiPicks.isNotEmpty;
+        }
+        _scheduleAiRetry();
       }
     } finally {
       if (myId == _aiRequestId) {
@@ -197,18 +239,50 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Fills an empty picks section: the last saved AI picks if there are any
+  /// (up to a week old), otherwise the built-in top matches.
+  Future<void> _showBestAvailablePicks(
+      int myId, List<Restaurant> shortlist) async {
+    final saved = await _loadCachedAiPicks(
+        requireSameShortlist: false, maxAge: _aiStaleMaxAge);
+    if (myId != _aiRequestId) return;
+
+    final usable = (saved ?? const <AiPick>[])
+        .where((p) => restaurants.any((r) => r.id == p.restaurantId))
+        .toList();
+    if (usable.isNotEmpty) {
+      aiPicks = usable;
+      aiPicksAreFallback = false;
+      return;
+    }
+    aiPicks = AiRecommendationService.fallbackPicks(
+        profile: profile, shortlist: shortlist);
+    aiPicksAreFallback = aiPicks.isNotEmpty;
+  }
+
+  /// Tries the AI again after a short wait (20 s, then 1 min, then 3 min).
+  void _scheduleAiRetry() {
+    if (!isLoggedIn || _aiRetryCount >= _aiRetryDelays.length) return;
+    final delay = _aiRetryDelays[_aiRetryCount++];
+    _aiRetryTimer?.cancel();
+    _aiRetryTimer = Timer(delay, () {
+      if (isLoggedIn) loadAiRecommendations(forceRefresh: true, isRetry: true);
+    });
+  }
+
   /// Shows the last saved picks straight away on app start (no network),
   /// even before the final ranking is known. They are re-checked later.
   Future<void> _showCachedAiPicksQuickly() async {
     final cached = await _loadCachedAiPicks(requireSameShortlist: false);
     if (cached != null && aiPicks.isEmpty) {
       aiPicks = cached;
+      aiPicksAreFallback = false;
       notifyListeners();
     }
   }
 
   Future<List<AiPick>?> _loadCachedAiPicks(
-      {bool requireSameShortlist = true}) async {
+      {bool requireSameShortlist = true, Duration? maxAge}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_aiCacheKey);
@@ -216,7 +290,9 @@ class AppState extends ChangeNotifier {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       final cachedAt = DateTime.tryParse(decoded['cachedAt'] ?? '');
       if (cachedAt == null) return null;
-      if (DateTime.now().difference(cachedAt) > _aiCacheMaxAge) return null;
+      if (DateTime.now().difference(cachedAt) > (maxAge ?? _aiCacheMaxAge)) {
+        return null;
+      }
       if (requireSameShortlist && decoded['key'] != _shortlistKey()) {
         return null;
       }
@@ -1396,6 +1472,9 @@ class AppState extends ChangeNotifier {
     missingHealthFields = [];
     _healthProfileLoaded = false;
     aiPicks = [];
+    aiPicksAreFallback = false;
+    _aiRetryTimer?.cancel();
+    _aiRetryCount = 0;
     // Cancel any AI request still running so it cannot bring picks back.
     _aiRequestId++;
     _aiRequestRunning = false;

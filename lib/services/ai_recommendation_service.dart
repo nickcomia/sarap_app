@@ -15,12 +15,15 @@ import '../models.dart';
 /// The existing MatchingEngine already narrows/scores the full list —
 /// this only re-ranks and explains the top candidates it's handed, so a
 /// slow/failed AI call never blocks the app from showing recommendations.
+/// When the AI service is unavailable, [fallbackPicks] builds picks from the
+/// same matching data so the section is never empty.
 class AiRecommendationService {
   /// Replace with your deployed Vercel URL, e.g.
   /// 'https://sarap-ai-proxy.vercel.app/api/ai-picks'
   static const String _endpoint =
       'https://sarap-ai-proxy.vercel.app/api/ai-picks';
 
+  // The proxy gives up after about 24 s, so the app waits a little longer.
   static const Duration _timeout = Duration(seconds: 30);
 
   /// Takes the user's profile and a pre-scored shortlist of restaurants
@@ -123,5 +126,60 @@ Only use restaurantId values from the candidate list above. Do not invent restau
       debugPrint('STACK: $stack');
       return [];
     }
+  }
+
+  /// Picks built without the AI service, from the same data the matching
+  /// engine already uses. Used while the AI service is slow or down (and
+  /// while it is still answering), so the picks section is never empty and
+  /// works offline too. The shortlist is expected to be sorted best-first.
+  /// Each reason is made from real facts about the restaurant (cuisine and
+  /// budget fit, distance, rating, lighter dishes) — nothing is invented.
+  static List<AiPick> fallbackPicks({
+    required UserProfile profile,
+    required List<Restaurant> shortlist,
+    int maxPicks = 4,
+  }) {
+    String key(String s) => s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    final liked = profile.cuisines.map(key).toSet();
+    final hasBudgetCap = profile.maxBudget < 500; // 500+ means "no limit"
+
+    final picks = <AiPick>[];
+    for (final r in shortlist) {
+      if (picks.length >= maxPicks) break;
+
+      final parts = <String>[];
+      if (liked.contains(key(r.cuisine))) {
+        parts.add('matches your taste for ${r.cuisine}');
+      }
+      final typical = r.typicalPrice;
+      if (hasBudgetCap && typical != null && typical <= profile.maxBudget) {
+        parts.add('fits your ₱${profile.maxBudget.round()} budget');
+      }
+      if (profile.healthGoal == HealthGoal.lose &&
+          profile.hasValidHealthData &&
+          r.menuCalories.isNotEmpty) {
+        final lowest = r.menuCalories.reduce((a, b) => a < b ? a : b);
+        if (lowest <= profile.dailyCalorieTarget * 0.3) {
+          parts.add('has lighter dishes from $lowest kcal');
+        }
+      }
+      if (r.distanceKm > 0 && r.distanceKm <= 3) {
+        parts.add('is only ${r.distanceKm} km away');
+      }
+      if (r.rating >= 4.5) {
+        parts.add('is rated ${r.rating} stars');
+      }
+
+      String reason;
+      if (parts.isEmpty) {
+        reason = 'A strong match for your preferences (${r.matchPercent}%).';
+      } else {
+        final text =
+            parts.length == 1 ? parts[0] : '${parts[0]} and ${parts[1]}';
+        reason = '${text[0].toUpperCase()}${text.substring(1)}.';
+      }
+      picks.add(AiPick(restaurantId: r.id, reason: reason));
+    }
+    return picks;
   }
 }
