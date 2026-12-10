@@ -39,7 +39,9 @@ class ViolationOutcome {
 ///                                    strikes, bannedUntil, status, ... }
 ///   profiles/{uid}               -> onboarding + health profile fields
 ///   restaurants/{restaurantId}   -> sample Tanauan City restaurants
-///                                   (weekSchedule: { "1": {status,
+///                                   (cuisine: main cuisine text;
+///                                   cuisines: extra cuisines list, optional;
+///                                   weekSchedule: { "1": {status,
 ///                                   periods:[{opens, closes}], opens, closes}, ... }
 ///                                   1 = Monday ... 7 = Sunday; status is
 ///                                   "open", "closed" or "open24"; a missing
@@ -408,6 +410,7 @@ class FirebaseService {
       name: r['name'] ?? '',
       type: r['type'] ?? '',
       cuisine: r['cuisine'] ?? '',
+      cuisines: _asStringList(r['cuisines']),
       distanceKm: (r['distanceKm'] as num?)?.toDouble() ?? 0,
       matchPercent: (r['matchPercent'] as num?)?.toInt() ?? 0,
       priceRange: r['priceRange'] ?? '₱',
@@ -432,6 +435,7 @@ class FirebaseService {
         'name': r.name,
         'type': r.type,
         'cuisine': r.cuisine,
+        'cuisines': r.cuisines,
         'distanceKm': r.distanceKm,
         'matchPercent': r.matchPercent,
         'priceRange': r.priceRange,
@@ -479,6 +483,8 @@ class FirebaseService {
     required String name,
     required String type,
     required String cuisine,
+    // Extra cuisines besides the main one, e.g. ['Silog meals', 'Comfort food'].
+    List<String> cuisines = const [],
     String? priceRange, // optional: derived from priceMin/priceMax when given
     num? priceMin, // lowest dish price in PHP (int or double)
     num? priceMax, // highest dish price in PHP (int or double)
@@ -498,6 +504,7 @@ class FirebaseService {
       'name': name,
       'type': type,
       'cuisine': cuisine,
+      'cuisines': cuisines,
       'distanceKm': 0.0,
       'matchPercent': 80, // placeholder until the matching algorithm runs
       ..._priceFields(priceRange, priceMin, priceMax),
@@ -877,6 +884,8 @@ class FirebaseService {
     required String name,
     required String type,
     required String cuisine,
+    // Extra cuisines besides the main one, e.g. ['Silog meals', 'Comfort food'].
+    List<String> cuisines = const [],
     String? priceRange, // optional: derived from priceMin/priceMax when given
     num? priceMin, // lowest dish price in PHP (int or double)
     num? priceMax, // highest dish price in PHP (int or double)
@@ -896,6 +905,7 @@ class FirebaseService {
       'name': name,
       'type': type,
       'cuisine': cuisine,
+      'cuisines': cuisines,
       ..._priceFields(priceRange, priceMin, priceMax),
       'rating': rating,
       'address': address,
@@ -1074,7 +1084,8 @@ class FirebaseService {
     }
 
     final names = <String, String>{};
-    final cuisineOf = <String, String>{};
+    // Every cuisine of a restaurant: its main cuisine plus any extra ones.
+    final cuisinesOf = <String, List<String>>{};
     final typeCounts = <String, int>{};
     final cuisineCounts = <String, int>{};
     final tagSupply = <String, int>{};
@@ -1095,8 +1106,16 @@ class FirebaseService {
       final type = (m['type'] ?? 'Other').toString();
       typeCounts[type] = (typeCounts[type] ?? 0) + 1;
       final cuisine = (m['cuisine'] ?? 'Other').toString();
-      cuisineOf[d.id] = cuisine;
-      cuisineCounts[cuisine] = (cuisineCounts[cuisine] ?? 0) + 1;
+      final allCuisines = <String>[];
+      final seenCuisine = <String>{};
+      for (final c in [cuisine, ..._asStringList(m['cuisines'])]) {
+        final t = c.trim();
+        if (t.isNotEmpty && seenCuisine.add(t.toLowerCase())) allCuisines.add(t);
+      }
+      cuisinesOf[d.id] = allCuisines;
+      for (final c in allCuisines) {
+        cuisineCounts[c] = (cuisineCounts[c] ?? 0) + 1;
+      }
       for (final t in _asStringList(m['tags'])) {
         final k = t.toLowerCase().trim();
         if (k.isNotEmpty) tagSupply[k] = (tagSupply[k] ?? 0) + 1;
@@ -1142,8 +1161,9 @@ class FirebaseService {
     final noSaveNames = <String>[];
     if (savedOk) {
       saved.forEach((id, n) {
-        final c = cuisineOf[id];
-        if (c != null) savesByCuisine[c] = (savesByCuisine[c] ?? 0) + n;
+        for (final c in cuisinesOf[id] ?? const <String>[]) {
+          savesByCuisine[c] = (savesByCuisine[c] ?? 0) + n;
+        }
         mostSaved[names[id] ?? id] = n;
       });
       for (final id in names.keys) {
@@ -1615,6 +1635,7 @@ class FirebaseService {
           'dishName': meal.dishName,
           'restaurantName': meal.restaurantName,
           'calories': meal.calories,
+          'servingSize': meal.servingSize, // NEW
         });
       }
     }
@@ -1712,6 +1733,7 @@ class FirebaseService {
     String? dishName,
     String? restaurantName,
     int? calories,
+    String? servingSize, // NEW
   }) async {
     final uid = currentUid;
     if (uid == null) return;
@@ -1725,6 +1747,7 @@ class FirebaseService {
         'dishName': dishName,
         'restaurantName': restaurantName,
         'calories': calories,
+        'servingSize': servingSize, // NEW
       });
     }, timeout: const Duration(seconds: 10));
   }

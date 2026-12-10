@@ -12,15 +12,19 @@ class Step1FoodPreferences extends StatefulWidget {
 class _Step1FoodPreferencesState extends State<Step1FoodPreferences> {
   final profile = AppState.instance.profile;
 
-     static const establishmentTypes = [
-     'Café',
-     'Restaurant',
-     'Karinderyá',
-     'Fast food',
-     'Eatery',
-     'Bakeshop',
-     'Street food',
-   ];
+  static const establishmentTypes = [
+    'Café',
+    'Restaurant',
+    'Karinderyá',
+    'Fast food',
+    'Eatery',
+    'Bakeshop',
+    'Street food',
+  ];
+
+  /// Keep this list identical to _baseCuisines in the admin restaurant form
+  /// (admin_add_restaurant_screen.dart), because matching compares the exact
+  /// text.
   static const cuisines = [
     'Filipino',
     'Asian fusion',
@@ -29,6 +33,10 @@ class _Step1FoodPreferencesState extends State<Step1FoodPreferences> {
     'Silog meals',
     'Bakery',
     'Western',
+    'Coffee',
+    'Pizza',
+    'Chicken',
+    'Fast food',
   ];
   static const mealTypes = ['Breakfast', 'Lunch', 'Dinner', 'Merienda', 'Late night'];
 

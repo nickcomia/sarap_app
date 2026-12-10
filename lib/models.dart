@@ -284,7 +284,14 @@ class Restaurant {
   /// One or more establishment types separated by commas, for example
   /// "Café", "Fast food", or "Restaurant, Bar".
   final String type;
+
+  /// The main cuisine, for example "Filipino".
   final String cuisine;
+
+  /// Extra cuisines this place also serves, for example ["Silog meals",
+  /// "Comfort food"]. Empty for older records. Use [allCuisines] to get the
+  /// main cuisine and the extra ones together.
+  final List<String> cuisines;
   double distanceKm; // live-updated from GPS once location is available
   int matchPercent; // computed live by MatchingEngine against the user's profile
 
@@ -333,6 +340,7 @@ class Restaurant {
     required this.name,
     required this.type,
     required this.cuisine,
+    this.cuisines = const [],
     required this.distanceKm,
     required this.matchPercent,
     required this.priceRange,
@@ -352,6 +360,16 @@ class Restaurant {
     this.dayHours,
     this.isSaved = false,
   });
+
+  /// The main [cuisine] first, then any extra [cuisines], without duplicates
+  /// (compared ignoring capital letters).
+  List<String> get allCuisines {
+    final seen = <String>{};
+    return [
+      if (cuisine.trim().isNotEmpty) cuisine.trim(),
+      ...cuisines.map((c) => c.trim()),
+    ].where((c) => c.isNotEmpty && seen.add(c.toLowerCase())).toList();
+  }
 
   /// True when a usable lowest and highest price are stored.
   bool get hasPriceRange =>
@@ -798,6 +816,10 @@ class MealEntry {
   String? restaurantName;
   int? calories;
 
+  /// What one serving is, e.g. "1 slice" or "16 oz cup". Null when unknown
+  /// (manual logs, plans saved before this field existed).
+  String? servingSize;
+
   /// True once the diner marks this planned meal as eaten.
   bool eaten;
 
@@ -808,6 +830,7 @@ class MealEntry {
     this.dishName,
     this.restaurantName,
     this.calories,
+    this.servingSize,
     this.eaten = false,
   });
 }

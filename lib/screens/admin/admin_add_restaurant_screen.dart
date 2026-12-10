@@ -36,6 +36,10 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
 
   String _type = 'Restaurant';
   String _cuisine = 'Filipino';
+
+  /// Extra cuisines the place also serves, besides the main [_cuisine]
+  /// (for example "Silog meals" or "Comfort food").
+  final Set<String> _extraCuisines = {};
   bool _openEnded = false;
   String? _oldPriceText; // shown when the saved price was not a range (e.g. "₱₱")
   bool _saving = false;
@@ -74,6 +78,10 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
     'Silog meals',
     'Bakery',
     'Western',
+    'Coffee',
+    'Pizza',
+    'Chicken',
+    'Fast food',
   ];
 
   bool get _isEdit => widget.restaurant != null;
@@ -149,6 +157,9 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
     if (r != null) {
       _nameCtrl.text = r.name;
       if (r.cuisine.trim().isNotEmpty) _cuisine = _canonicalCuisine(r.cuisine);
+      // Extra cuisines saved before. The main cuisine is not repeated here.
+      _extraCuisines.addAll(r.cuisines.map(_canonicalCuisine));
+      _extraCuisines.remove(_cuisine);
       _addressCtrl.text = r.address;
       _descriptionCtrl.text = r.description;
       _tagsCtrl.text = r.tags.join(', ');
@@ -502,6 +513,9 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
         .toList();
     final rating = double.tryParse(_ratingCtrl.text.trim()) ?? 4.5;
 
+    // The extra cuisines, never repeating the main one.
+    final extraCuisines = _extraCuisines.where((c) => c != _cuisine).toList();
+
     setState(() => _saving = true);
     try {
       if (_isEdit) {
@@ -510,6 +524,7 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
           name: _nameCtrl.text.trim(),
           type: _type,
           cuisine: _cuisine,
+          cuisines: extraCuisines,
           priceRange: priceText,
           rating: rating,
           address: _addressCtrl.text.trim(),
@@ -527,6 +542,7 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
           name: _nameCtrl.text.trim(),
           type: _type,
           cuisine: _cuisine,
+          cuisines: extraCuisines,
           priceRange: priceText,
           rating: rating,
           address: _addressCtrl.text.trim(),
@@ -860,11 +876,41 @@ class _AdminAddRestaurantScreenState extends State<AdminAddRestaurantScreen> {
                 const SizedBox(height: 14),
                 DropdownButtonFormField<String>(
                   initialValue: _cuisine,
-                  decoration: const InputDecoration(labelText: 'Cuisine'),
+                  isExpanded: true,
+                  menuMaxHeight: 320,
+                  decoration: const InputDecoration(labelText: 'Main cuisine'),
                   items: _cuisines
                       .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                       .toList(),
-                  onChanged: (v) => setState(() => _cuisine = v!),
+                  onChanged: (v) => setState(() {
+                    _cuisine = v!;
+                    // The main cuisine is never also an "also serves" choice.
+                    _extraCuisines.remove(v);
+                  }),
+                ),
+                const SizedBox(height: 10),
+                const Text('Also serves',
+                    style: TextStyle(fontSize: 12.5, color: AppColors.muted)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 0,
+                  children: [
+                    for (final c in _baseCuisines)
+                      if (c != _cuisine)
+                        FilterChip(
+                          label: Text(c),
+                          visualDensity: VisualDensity.compact,
+                          selected: _extraCuisines.contains(c),
+                          onSelected: (v) => setState(() {
+                            if (v) {
+                              _extraCuisines.add(c);
+                            } else {
+                              _extraCuisines.remove(c);
+                            }
+                          }),
+                        ),
+                  ],
                 ),
                 const SizedBox(height: 14),
                 Row(

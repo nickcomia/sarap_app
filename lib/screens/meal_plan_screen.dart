@@ -450,6 +450,16 @@ class _MealPlanScreenState extends State<MealPlanScreen> {
                 const SizedBox(height: 2),
                 Text('${meal.restaurantName} • ${meal.calories} kcal',
                     style: TextStyle(color: colors.muted, fontSize: 12)),
+                // Serving size: shown only when known (hidden for manual
+                // logs and plans saved before this field existed).
+                if (meal.servingSize != null) ...[
+                  const SizedBox(height: 2),
+                  Text('Serving: ${meal.servingSize}',
+                      style: TextStyle(
+                          color: colors.primaryDark,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600)),
+                ],
               ],
             ),
           ),
@@ -705,6 +715,17 @@ class _OptionPickerSheetState extends State<_OptionPickerSheet> {
                                       style: TextStyle(
                                           color: colors.muted, fontSize: 12),
                                     ),
+                                    if (o.item.servingSize != null)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 2),
+                                        child: Text(
+                                          'Serving: ${o.item.servingSize}',
+                                          style: TextStyle(
+                                              color: colors.primaryDark,
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w600),
+                                        ),
+                                      ),
                                   ],
                                 ),
                               ),
@@ -971,6 +992,17 @@ class _EditMealSheetState extends State<_EditMealSheet> {
                   ),
                 ),
               ),
+              // Serving size of the dish currently in this slot. The
+              // calories above are for this serving. Hidden for home-cooked
+              // entries and for meals with no serving size on record.
+              if (_fromRestaurant && widget.meal.servingSize != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6, left: 4),
+                  child: Text(
+                    'Serving size: ${widget.meal.servingSize}',
+                    style: TextStyle(color: colors.muted, fontSize: 12),
+                  ),
+                ),
               const SizedBox(height: 20),
               // Both buttons wrapped in Flexible: this steers the Row onto
               // the flex layout path instead of the intrinsic-width path.

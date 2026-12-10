@@ -964,6 +964,7 @@ class AppState extends ChangeNotifier {
           dishName: e['dishName'],
           restaurantName: e['restaurantName'],
           calories: e['calories'] == null ? null : int.parse(e['calories'].toString()),
+          servingSize: e['servingSize'] as String?, // NEW
         );
       }
 
@@ -1025,6 +1026,7 @@ class AppState extends ChangeNotifier {
     required String? dishName,
     required String? restaurantName,
     required int? calories,
+    String? servingSize, // NEW: what one serving is, when known
     String? source, // set only for meals the user chose on purpose
     MenuItem? item,
     Restaurant? restaurant,
@@ -1043,6 +1045,7 @@ class AppState extends ChangeNotifier {
           dishName: dishName,
           restaurantName: restaurantName,
           calories: calories,
+          servingSize: servingSize, // NEW
         ).timeout(_networkTimeout);
       } catch (_) {
         planMessage = 'Could not save your change. Check your connection and '
@@ -1055,6 +1058,7 @@ class AppState extends ChangeNotifier {
     entry.dishName = dishName;
     entry.restaurantName = restaurantName;
     entry.calories = calories;
+    entry.servingSize = servingSize; // NEW
     if (entry.eaten) {
       entry.eaten = false;
       if (isLoggedIn) {
@@ -1191,7 +1195,8 @@ class AppState extends ChangeNotifier {
     await _commitSlot(dayIndex, slot,
         dishName: alt.dishName,
         restaurantName: alt.restaurantName,
-        calories: alt.calories);
+        calories: alt.calories,
+        servingSize: alt.servingSize); // NEW
   }
 
   /// Manually sets a meal slot's contents — used by the "log what I ate"
@@ -1412,6 +1417,7 @@ class AppState extends ChangeNotifier {
         dishName: chosen.item.name,
         restaurantName: chosen.restaurantName,
         calories: chosen.item.calories,
+        servingSize: chosen.item.servingSize, // NEW
         source: 'picked',
         item: chosen.item,
         restaurant: _restaurantById(chosen.item.restaurantId));
@@ -1458,6 +1464,7 @@ class AppState extends ChangeNotifier {
         dishName: item.name,
         restaurantName: restaurant.name,
         calories: item.calories,
+        servingSize: item.servingSize, // NEW
         source: 'restaurant_page',
         item: item,
         restaurant: restaurant);

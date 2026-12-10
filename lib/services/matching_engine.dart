@@ -54,10 +54,15 @@ class MatchingEngine {
     double score = 0;
 
     // --- Cuisine preference (25 pts) ---
+    // A restaurant can serve several cuisines (its main cuisine plus any
+    // extra ones), so it matches when ANY of them is one the diner picked.
     if (profile.cuisines.isEmpty) {
       score += 15; // neutral credit — no stated preference to violate
-    } else if (profile.cuisines.map(_key).contains(_key(restaurant.cuisine))) {
-      score += 25;
+    } else {
+      final wanted = profile.cuisines.map(_key).toSet();
+      if (restaurant.allCuisines.any((c) => wanted.contains(_key(c)))) {
+        score += 25;
+      }
     }
 
     // --- Establishment type (15 pts) ---
@@ -132,11 +137,15 @@ class MatchingEngine {
   /// Up to 8 extra points for places that match what this user really
   /// chooses: up to 5 for a cuisine they pick often, up to 3 for a place
   /// they have picked before. Ignored until there are at least 3 choices.
+  /// For a place with several cuisines, the one the user picks most counts.
   static double _historyBonus(UserProfile profile, Restaurant r) {
     final t = profile.taste;
     if (!t.isUseful) return 0;
     var bonus = 0.0;
-    bonus += 5 * (t.cuisineShare(r.cuisine) / 0.5).clamp(0.0, 1.0).toDouble();
+    final share = r.allCuisines
+        .map(t.cuisineShare)
+        .fold<double>(0, (a, b) => max(a, b));
+    bonus += 5 * (share / 0.5).clamp(0.0, 1.0).toDouble();
     bonus += min(3, t.restaurantCounts[r.id] ?? 0).toDouble();
     return bonus;
   }
@@ -468,6 +477,7 @@ class MatchingEngine {
       dishName: chosen.name,
       restaurantName: restaurantNamesById[chosen.restaurantId] ?? 'Unknown',
       calories: chosen.calories,
+      servingSize: chosen.servingSize, // NEW
     );
   }
 
@@ -511,6 +521,7 @@ class MatchingEngine {
           dishName: chosen.name,
           restaurantName: restaurantNamesById[chosen.restaurantId] ?? 'Unknown',
           calories: chosen.calories,
+          servingSize: chosen.servingSize, // NEW
         );
       }).toList();
       return DayPlan(
